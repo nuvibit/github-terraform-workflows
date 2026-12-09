@@ -1,0 +1,257 @@
+name: NTC REGISTRY PUBLISH
+
+# Publishes a released module version to the NTC Registry: an S3 archive bucket per registry environment that serves
+# the Terraform module registry protocol. Called by NTC module repositories after terraform-module-release.yml has
+# created a new release.
+#
+# Publisher contract:
+# - key:     modules/nuvibit/<name>/<provider>/<version>.zip, name and provider taken from the repository name
+#            terraform-<provider>-<name>, version = git tag without a leading "v"
+# - archive: git archive --format=zip <tag> (.tf files at the archive root, export-ignore honoured)
+# - upload:  conditional create (If-None-Match: *) with content type application/zip. Published versions are immutable:
+#            S3 answers 412 for a version that already exists, which this workflow reports and treats as done, so a
+#            failed run can simply be re-run.
+#
+# The archive is built once and the same bytes are uploaded to every target. The caller must grant
+# `id-token: write` and `contents: read`; each target's publisher role trusts the caller repository's GitHub OIDC
+# subject (repo:<owner>/<repo>:ref:refs/heads/<release_branch>), so the workflow only works from the release branch.
+
+on:
+  workflow_call:
+    inputs:
+      github_runner:
+        description: 'Name of GitHub-hosted runner or self-hosted runner'
+        default: 'ubuntu-latest'
+        required: false
+        type: string
+      git_tag:
+        description: 'Git tag of the release to publish (e.g. v1.2.3); the version is the tag without a leading "v"'
+        required: true
+        type: string
+      registry_targets:
+        description: 'JSON array of registry targets [{"name": "registry-prod", "aws_region": "eu-central-1", "role_arn": "arn:aws:iam::<account>:role/<publisher role>", "bucket": "<archive bucket>"}]'
+        required: true
+        type: string
+      release_branch:
+        description: 'Branch the release tag must be reachable from'
+        default: 'main'
+        required: false
+        type: string
+      module_name:
+        description: 'Override the module name derived from the repository name terraform-<provider>-<name>'
+        default: ''
+        required: false
+        type: string
+      module_provider:
+        description: 'Override the module provider derived from the repository name terraform-<provider>-<name>'
+        default: ''
+        required: false
+        type: string
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Build module archive
+    runs-on: ${{ inputs.github_runner }}
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+      module_name: ${{ steps.archive.outputs.module_name }}
+      module_provider: ${{ steps.archive.outputs.module_provider }}
+      module_version: ${{ steps.archive.outputs.module_version }}
+      key: ${{ steps.archive.outputs.key }}
+      sha256: ${{ steps.archive.outputs.sha256 }}
+
+    steps:
+      - name: Validate Registry Targets
+        id: targets
+        env:
+          REGISTRY_TARGETS: ${{ inputs.registry_targets }}
+        run: |
+          if [[ -z "${REGISTRY_TARGETS// }" ]]; then
+            echo "::error::registry_targets is empty; pass the registry targets (e.g. an organization variable) to publish"
+            exit 1
+          fi
+          if ! jq -e '
+            type == "array" and length > 0
+            and ([.[].name] | length == (unique | length))
+            and all(.[];
+              (.name       | type == "string" and test("^[A-Za-z0-9._-]{1,64}$")) and
+              (.aws_region | type == "string" and test("^[a-z]{2}(-[a-z]+)+-[0-9]+$")) and
+              (.role_arn   | type == "string" and test("^arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$")) and
+              (.bucket     | type == "string" and test("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")))
+          ' <<<"$REGISTRY_TARGETS" >/dev/null; then
+            echo "::error::registry_targets must be a non-empty JSON array of objects with a unique name, aws_region, role_arn and bucket"
+            exit 1
+          fi
+          echo "matrix=$(jq -c '[.[] | {name, aws_region, role_arn, bucket}]' <<<"$REGISTRY_TARGETS")" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Build Archive
+        id: archive
+        env:
+          TAG: ${{ inputs.git_tag }}
+          RELEASE_BRANCH: ${{ inputs.release_branch }}
+          NAME_OVERRIDE: ${{ inputs.module_name }}
+          PROVIDER_OVERRIDE: ${{ inputs.module_provider }}
+        run: |
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          NAME="$NAME_OVERRIDE"
+          PROVIDER="$PROVIDER_OVERRIDE"
+          if [[ "$REPO_NAME" =~ ^terraform-([a-z0-9]+)-(.+)$ ]]; then
+            NAME="${NAME:-${BASH_REMATCH[2]}}"
+            PROVIDER="${PROVIDER:-${BASH_REMATCH[1]}}"
+          fi
+          if [[ -z "$NAME" || -z "$PROVIDER" ]]; then
+            echo "::error::'$REPO_NAME' is not named terraform-<provider>-<name>; set module_name and module_provider"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+
+          # Same rules as the registry: Terraform's address rules narrowed to lowercase, the reserved ntc- prefix and
+          # strict semantic versions. An archive the registry does not accept would be stored but never served, and
+          # it cannot be deleted again.
+          NAME_RULE='^[a-z0-9]([a-z0-9_-]{0,62}[a-z0-9])?$'
+          PROVIDER_RULE='^[a-z0-9]{1,64}$'
+          SEMVER='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?(\+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$'
+          if [[ ! "$NAME" =~ $NAME_RULE || "$NAME" != ntc-* ]]; then
+            echo "::error::'$NAME' is not a valid NTC module name (ntc-, then lowercase letters, digits, '-' and '_', at most 64 characters, ending with a letter or digit)"
+            exit 1
+          fi
+          if [[ ! "$PROVIDER" =~ $PROVIDER_RULE ]]; then
+            echo "::error::'$PROVIDER' is not a valid provider (1 to 64 lowercase letters and digits)"
+            exit 1
+          fi
+          if [[ ! "$VERSION" =~ $SEMVER ]]; then
+            echo "::error::'$VERSION' (from tag '$TAG') is not a semantic version"
+            exit 1
+          fi
+          PRERELEASE="${BASH_REMATCH[5]:-}"
+          if [[ -n "$PRERELEASE" ]]; then
+            IFS='.' read -r -a IDENTIFIERS <<<"$PRERELEASE"
+            for identifier in "${IDENTIFIERS[@]}"; do
+              if [[ "$identifier" =~ ^0[0-9]+$ ]]; then
+                echo "::error::'$VERSION' has a numeric pre-release identifier with a leading zero"
+                exit 1
+              fi
+            done
+          fi
+
+          # Only release tags on the release branch are published, whichever ref the caller ran from.
+          if ! git rev-parse -q --verify "refs/tags/${TAG}^{commit}" >/dev/null; then
+            echo "::error::tag '$TAG' does not exist"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "refs/tags/${TAG}^{commit}" "refs/remotes/origin/${RELEASE_BRANCH}"; then
+            echo "::error::tag '$TAG' is not reachable from '$RELEASE_BRANCH'"
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/ntc-registry"
+          ZIP="$RUNNER_TEMP/ntc-registry/module.zip"
+          git archive --format=zip --output "$ZIP" "refs/tags/${TAG}"
+          # list first: `unzip | grep -q` fails at random under pipefail (grep exits early, unzip gets SIGPIPE)
+          ENTRIES="$(unzip -Z1 "$ZIP")"
+          if ! grep -qE '^[^/]+\.tf$' <<<"$ENTRIES"; then
+            echo "::error::the archive of '$TAG' has no .tf files at its root"
+            exit 1
+          fi
+          SHA256="$(sha256sum "$ZIP" | cut -d' ' -f1)"
+
+          {
+            echo "module_name=$NAME"
+            echo "module_provider=$PROVIDER"
+            echo "module_version=$VERSION"
+            echo "key=modules/nuvibit/${NAME}/${PROVIDER}/${VERSION}.zip"
+            echo "sha256=$SHA256"
+          } >> "$GITHUB_OUTPUT"
+          echo "archive of $TAG: $(wc -l <<<"$ENTRIES") entries, $(stat -c %s "$ZIP") bytes, sha256 $SHA256"
+
+      - name: Upload Archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ntc-registry-archive
+          path: ${{ runner.temp }}/ntc-registry/module.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish to ${{ matrix.name }}
+    needs: prepare
+    runs-on: ${{ inputs.github_runner }}
+    permissions:
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Download Archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ntc-registry-archive
+          path: ${{ runner.temp }}/ntc-registry
+
+      - name: Verify Archive
+        env:
+          EXPECTED_SHA256: ${{ needs.prepare.outputs.sha256 }}
+        run: |
+          echo "$EXPECTED_SHA256  $RUNNER_TEMP/ntc-registry/module.zip" | sha256sum --check --status \
+            || { echo "::error::the downloaded archive does not match the one built"; exit 1; }
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@cbe3b392738ccf3f987d68400dafcf4b0624a56c # v6
+        with:
+          role-to-assume: ${{ matrix.role_arn }}
+          aws-region: ${{ matrix.aws_region }}
+          role-session-name: ntc-registry-publish-${{ github.run_id }}
+
+      - name: Publish Module Version
+        id: publish
+        env:
+          TARGET: ${{ matrix.name }}
+          BUCKET: ${{ matrix.bucket }}
+          KEY: ${{ needs.prepare.outputs.key }}
+        run: |
+          if OUTPUT="$(aws s3api put-object --bucket "$BUCKET" --key "$KEY" \
+              --body "$RUNNER_TEMP/ntc-registry/module.zip" \
+              --content-type application/zip --if-none-match '*' 2>&1)"; then
+            echo "result=published" >> "$GITHUB_OUTPUT"
+            echo "published s3://$BUCKET/$KEY"
+          elif grep -q PreconditionFailed <<<"$OUTPUT"; then
+            # versions are immutable: the version exists (an earlier run or an operator published it)
+            echo "result=already published" >> "$GITHUB_OUTPUT"
+            echo "::notice::$KEY is already published in $TARGET; published versions are immutable"
+          else
+            echo "$OUTPUT"
+            if grep -q AccessDenied <<<"$OUTPUT"; then
+              echo "::error::access denied: check that the publisher role trusts this repository's OIDC subject and that no organization RCP (e.g. SSE-KMS enforcement) blocks writes to the archive bucket"
+            fi
+            exit 1
+          fi
+
+      - name: Workflow Summary
+        if: ${{ always() }}
+        env:
+          TARGET: ${{ matrix.name }}
+          MODULE: ${{ needs.prepare.outputs.module_name }}/${{ needs.prepare.outputs.module_provider }}
+          VERSION: ${{ needs.prepare.outputs.module_version }}
+          RESULT: ${{ steps.publish.outputs.result || 'failed' }}
+        run: |
+          {
+            echo '### NTC REGISTRY PUBLISH :package:'
+            echo ''
+            echo '| target | module | version | result |'
+            echo '|---|---|---|---|'
+            echo "| $TARGET | $MODULE | $VERSION | $RESULT |"
+          } >> "$GITHUB_STEP_SUMMARY"

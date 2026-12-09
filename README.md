@@ -68,6 +68,7 @@ Choose the appropriate workflow category for your use case:
 ### **🔧 Module Development**  
 - [Terraform Module Test Workflow](#terraform-module-test-workflow) - Automated testing with Terratest
 - [Terraform Module Release Workflow](#terraform-module-release-workflow) - Automated semantic versioning and releases
+- [NTC Registry Publish Workflow](#ntc-registry-publish-workflow) - Publish released NTC module versions to the NTC Registry
 <br><br>
 
 ## 🔒 **Enhanced Security Model**
@@ -103,6 +104,8 @@ For accessing private Terraform modules hosted on Github, create a separate GitH
 The reusable Github Workflows include the following public Github Actions:
 
 - [`@actions/checkout`](https://github.com/actions/checkout)
+- [`@actions/download-artifact`](https://github.com/actions/download-artifact)
+- [`@actions/upload-artifact`](https://github.com/actions/upload-artifact)
 - [`@actions/setup-go`](https://github.com/actions/setup-go)
 - [`@actions/create-github-app-token`](https://github.com/actions/create-github-app-token)
 - [`@ad-m/github-push-action`](https://github.com/ad-m/github-push-action)
@@ -653,6 +656,13 @@ jobs:
 | `GH_APP_ID` | GitHub App ID for enhanced authentication (replaces GITHUB_TOKEN) | **true** |
 | `GH_APP_PRIVATE_KEY` | GitHub App private key for enhanced authentication | **true** |
 
+### Outputs [Terraform Module Release Workflow]
+| Name | Description |
+|------|-------------|
+| `new_release_published` | `true` when a new release was published, otherwise `false` |
+| `new_release_version` | Version of the new release (e.g. `1.2.3`), empty when no release was published |
+| `new_release_git_tag` | Git tag of the new release (e.g. `v1.2.3`), empty when no release was published |
+
 ### Usage [Terraform Module Release Workflow]
 ```yaml
 name: TERRAFORM MODULE RELEASE
@@ -704,6 +714,80 @@ jobs:
     secrets:
       GH_APP_ID: ${{ secrets.GH_APP_ID }}
       GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+```
+
+
+>## NTC Registry Publish Workflow
+* **Purpose**: Publish a released NTC module version to the NTC Registry
+* **Target**: Nuvibit Terraform Collection (NTC) module repositories
+* Runs after the [Terraform Module Release Workflow](#terraform-module-release-workflow) when a new release was published
+* Uploads the release archive to the S3 archive bucket of every registry target, authenticated with GitHub OIDC
+
+### :white_check_mark: Features
+* **Immutable versions**: Every upload is a conditional create (`If-None-Match: *`), so a published version is never replaced
+* **Safe re-runs**: A version that already exists is reported as `already published` instead of failing the run
+* **One archive for all targets**: The archive is built once and the same bytes, checked by SHA-256, go to every target
+* **Release tags only**: The tag must exist and be reachable from the release branch
+* **Registry rules enforced before upload**: Module name (reserved `ntc-` prefix), provider and semantic version are validated, and the archive must have `.tf` files at its root
+
+### Workflow Steps
+`After a new release on the release branch`
+1. **Validate Registry Targets** - Check the targets JSON
+2. **Build Archive** - Derive name, provider and version, validate them and the tag, run `git archive --format=zip <tag>`
+3. **Publish** (one job per target) - Assume the target's publisher role and upload to `modules/nuvibit/<name>/<provider>/<version>.zip`
+
+Name and provider come from the repository name `terraform-<provider>-<name>` (e.g. `terraform-aws-ntc-route53` becomes `ntc-route53` / `aws`), the version is the git tag without a leading `v`.
+
+### Inputs [NTC Registry Publish Workflow]
+| Name | Description | Default | Required |
+|------|-------------|---------|----------|
+| `github_runner` | Name of GitHub-hosted runner or self-hosted runner | `ubuntu-latest` | false |
+| `git_tag` | Git tag of the release to publish | | **true** |
+| `registry_targets` | JSON array of registry targets (see below) | | **true** |
+| `release_branch` | Branch the release tag must be reachable from | `main` | false |
+| `module_name` | Override the module name derived from the repository name | | false |
+| `module_provider` | Override the module provider derived from the repository name | | false |
+
+### Registry Targets Format
+```json
+[
+  {
+    "name": "registry-prod",
+    "aws_region": "eu-central-1",
+    "role_arn": "arn:aws:iam::111111111111:role/example-oidc-ntc-registry-publisher-role",
+    "bucket": "example-ntc-registry-111111111111"
+  }
+]
+```
+Keep the targets in an organization or repository variable and pass them in, so a new registry environment does not need a change in every module repository. Each target's publisher role must trust the calling repository's OIDC subject `repo:<owner>/<repo>:ref:refs/heads/<release_branch>`.
+
+### Usage [NTC Registry Publish Workflow]
+```yaml
+name: TERRAFORM MODULE
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  terraform-module-release:
+    uses: nuvibit/github-terraform-workflows/.github/workflows/terraform-module-release.yml@v2
+    secrets:
+      GH_APP_ID: ${{ secrets.GH_APP_ID }}
+      GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+
+  ntc-registry-publish:
+    needs: terraform-module-release
+    if: ${{ needs.terraform-module-release.outputs.new_release_published == 'true' }}
+    uses: nuvibit/github-terraform-workflows/.github/workflows/ntc-registry-publish.yml@v2
+    with:
+      git_tag: ${{ needs.terraform-module-release.outputs.new_release_git_tag }}
+      registry_targets: ${{ vars.NTC_REGISTRY_TARGETS }}
 ```
 
 <!-- AUTHORS -->
