@@ -28,6 +28,16 @@ on:
         default: ${{ github.repository }}/${{ github.event.pull_request.head.ref || github.ref }}
         required: false
         type: string
+    outputs:
+      new_release_published:
+        description: 'Whether a new release was published ("true" or "false")'
+        value: ${{ jobs.release.outputs.new_release_published }}
+      new_release_version:
+        description: 'Version of the new release (e.g. 1.2.3), empty when no release was published'
+        value: ${{ jobs.release.outputs.new_release_version }}
+      new_release_git_tag:
+        description: 'Git tag of the new release (e.g. v1.2.3), empty when no release was published'
+        value: ${{ jobs.release.outputs.new_release_git_tag }}
     secrets:
       # GitHub App credentials to use instead of default GITHUB_TOKEN to avoid not triggering workflow runs on commit
       # make sure the Github App has the necessary permissions to push to the repository (bypassing branch protection rules)
@@ -42,6 +52,10 @@ concurrency: ${{ inputs.concurrency_group }}
 jobs:
   release:
     runs-on: ${{ inputs.github_runner }}
+    outputs:
+      new_release_published: ${{ steps.semantic.outputs.new_release_published }}
+      new_release_version: ${{ steps.semantic.outputs.new_release_version }}
+      new_release_git_tag: ${{ steps.semantic.outputs.new_release_git_tag }}
 
     steps:
       - name: Get Github Access Token
