@@ -93,6 +93,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          # the head of the release branch, not the commit of the event: on a push event the release tag points to the
+          # release commit, which semantic-release pushes after the event commit. Without 'ref', checkout resets
+          # origin/<release_branch> to the event commit and the release tag is not reachable from it.
+          ref: ${{ inputs.release_branch }}
           persist-credentials: false
           fetch-depth: 0
 
