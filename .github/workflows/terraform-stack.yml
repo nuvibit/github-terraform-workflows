@@ -50,6 +50,11 @@ on:
         default: 'latest'
         required: false
         type: string
+      enforce_lockfile:
+        description: 'Run init with "-lockfile=readonly" (requires "enable_terraform_execution" to be true). Fails if .terraform.lock.hcl is missing or would change, so provider versions only change through a reviewed commit.'
+        default: false
+        required: false
+        type: boolean
       terraform_working_directory:
         description: 'A relative path starting with "." that Terraform will execute within (e.g. "./infrastructure")'
         default: '.'
@@ -519,12 +524,20 @@ jobs:
       - name: Terraform Init
         if: ${{ steps.set_execution_type.outputs.type != 'skip' }}
         id: init
+        env:
+          TF_BIN: ${{ inputs.use_opentofu && 'tofu' || 'terraform' }}
+          ENFORCE_LOCKFILE: ${{ inputs.enforce_lockfile }}
         run: |
-          if [[ "${{ inputs.use_opentofu }}" == "true" ]]; then
-            tofu init
-          else
-            terraform init
+          init_args=(-input=false)
+          if [[ "${ENFORCE_LOCKFILE}" == "true" ]]; then
+            if [[ ! -f .terraform.lock.hcl ]]; then
+              echo "::error::enforce_lockfile is enabled but no .terraform.lock.hcl is committed in ${PWD}. Run '${TF_BIN} init' locally and commit the lock file."
+              exit 1
+            fi
+            init_args+=(-lockfile=readonly)
+            echo "::notice::Dependency lock file is enforced (read-only)"
           fi
+          "${TF_BIN}" init "${init_args[@]}"
         working-directory: ${{ inputs.terraform_working_directory }}
 
       - name: Terraform Plan
