@@ -148,6 +148,7 @@ In addition to these Github Actions, custom bash scripts are run to avoid using 
 * **Quality Gates**: Format, documentation, lint, and security checks
 * **OPA Policy Validation**: Enforce custom policies on Terraform plans with Open Policy Agent
 * **Optional Execution**: Enable terraform plan/apply with simple toggle
+* **Lock File Enforcement**: Optionally run init with a read-only dependency lock file so provider versions only change through reviewed commits
 * **GitHub App Authentication**: Enhanced security with scoped tokens instead of GITHUB_TOKEN
 * **Private Module Support**: Access private Terraform modules via GitHub App authentication
 * **Private Registry Support**: Support for private Terraform module registries
@@ -185,6 +186,7 @@ The Terraform Stack workflow consists of the following steps:
 | `aws_default_region` | Default AWS region to use for terraform execution | `eu-central-1` | false |
 | `aws_oidc_role_arn` | AWS OIDC role ARN to assume for terraform execution | `""` | false |
 | `terraform_version` | Terraform/OpenTofu version used inside github action | `latest` | false |
+| `enforce_lockfile` | Run init with `-lockfile=readonly`; fails if `.terraform.lock.hcl` is missing or out of date | `false` | false |
 | `terraform_working_directory` | A relative path starting with '.' that Terraform will execute within | `.` | false |
 | `terraform_modules_auth` | Authentication method for private modules (none/github-app) | `none` | false |
 | `terraform_modules_github_owner` | GitHub owner/organization name for private modules | `""` | false |
@@ -333,6 +335,33 @@ jobs:
       TERRAFORM_MODULES_APP_ID: ${{ secrets.TERRAFORM_MODULES_APP_ID }}
       TERRAFORM_MODULES_APP_PRIVATE_KEY: ${{ secrets.TERRAFORM_MODULES_APP_PRIVATE_KEY }}
       TERRAFORM_REGISTRY_TOKEN: ${{ secrets.TERRAFORM_REGISTRY_TOKEN }}
+```
+
+### Usage [Dependency Lock File Enforcement]
+*Only use provider versions that were committed and reviewed*
+
+```yaml
+jobs:
+  terraform-stack:
+    uses: nuvibit/github-terraform-workflows/.github/workflows/terraform-stack.yml@v2
+    with:
+      enable_terraform_execution: true
+      aws_oidc_role_arn: ${{ secrets.AWS_OIDC_ROLE_ARN }}
+      enforce_lockfile: true
+    secrets:
+      GH_APP_ID: ${{ secrets.GH_APP_ID }}
+      GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+```
+
+With `enforce_lockfile: true`, init runs with `-lockfile=readonly`. The workflow fails if `.terraform.lock.hcl` is not committed in `terraform_working_directory`, or if the committed lock file does not satisfy the configured provider constraints. Provider upgrades then happen locally (`terraform init -upgrade` or `tofu init -upgrade`) and go through a pull request like any other change.
+
+**Lock file and runner platforms:**
+Providers installed from the public registry record `zh:` checksums for all platforms, so a lock file created on macOS also works on Linux runners. Providers installed through a network or filesystem mirror only record `h1:` checksums for the local platform. In that case, add the runner platform explicitly before committing:
+
+```bash
+terraform providers lock -platform=linux_amd64 -platform=darwin_arm64
+# or
+tofu providers lock -platform=linux_amd64 -platform=darwin_arm64
 ```
 
 ### Usage [OPA Policy Validation Example]

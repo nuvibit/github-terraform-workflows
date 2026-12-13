@@ -50,6 +50,11 @@ on:
         default: 'latest'
         required: false
         type: string
+      enforce_lockfile:
+        description: 'Run init with "-lockfile=readonly" (requires "enable_terraform_execution" to be true). Fails if .terraform.lock.hcl is missing or would change, so provider versions only change through a reviewed commit.'
+        default: false
+        required: false
+        type: boolean
       terraform_working_directory:
         description: 'A relative path starting with "." that Terraform will execute within (e.g. "./infrastructure")'
         default: '.'
@@ -223,12 +228,10 @@ jobs:
 
       - name: Terraform Format
         id: fmt
+        env:
+          TF_BIN: ${{ inputs.use_opentofu && 'tofu' || 'terraform' }}
         run: |
-          if [[ "${{ inputs.use_opentofu }}" == "true" ]]; then
-            tofu fmt -recursive
-          else
-            terraform fmt -recursive
-          fi
+          "${TF_BIN}" fmt -recursive
         working-directory: ${{ inputs.terraform_working_directory }}
 
       - name: Commit files
@@ -519,35 +522,37 @@ jobs:
       - name: Terraform Init
         if: ${{ steps.set_execution_type.outputs.type != 'skip' }}
         id: init
+        env:
+          TF_BIN: ${{ inputs.use_opentofu && 'tofu' || 'terraform' }}
+          ENFORCE_LOCKFILE: ${{ inputs.enforce_lockfile }}
         run: |
-          if [[ "${{ inputs.use_opentofu }}" == "true" ]]; then
-            tofu init
-          else
-            terraform init
+          init_args=(-input=false)
+          if [[ "${ENFORCE_LOCKFILE}" == "true" ]]; then
+            if [[ ! -f .terraform.lock.hcl ]]; then
+              echo "::error::enforce_lockfile is enabled but no .terraform.lock.hcl is committed in ${PWD}. Run '${TF_BIN} init' locally and commit the lock file."
+              exit 1
+            fi
+            init_args+=(-lockfile=readonly)
+            echo "::notice::Dependency lock file is enforced (read-only)"
           fi
+          "${TF_BIN}" init "${init_args[@]}"
         working-directory: ${{ inputs.terraform_working_directory }}
 
       - name: Terraform Plan
         if: ${{ steps.set_execution_type.outputs.type == 'plan' || (inputs.enable_opa_policy_check && steps.set_execution_type.outputs.type == 'apply') }}
         id: plan
+        env:
+          TF_BIN: ${{ inputs.use_opentofu && 'tofu' || 'terraform' }}
+          OPA_ENABLED: ${{ inputs.enable_opa_policy_check }}
         run: |
           set -o pipefail
-          # Generate binary plan and JSON when OPA is enabled
-          if [[ "${{ inputs.enable_opa_policy_check }}" == "true" ]]; then
-            if [[ "${{ inputs.use_opentofu }}" == "true" ]]; then
-              tofu plan -out=tfplan -no-color -input=false 2>&1 | tee plan_output.txt
-              tofu show -json tfplan > tfplan.json
-            else
-              terraform plan -out=tfplan -no-color -input=false 2>&1 | tee plan_output.txt
-              terraform show -json tfplan > tfplan.json
-            fi
+          if [[ "${OPA_ENABLED}" == "true" ]]; then
+            # Generate binary plan and JSON when OPA is enabled
+            "${TF_BIN}" plan -out=tfplan -no-color -input=false 2>&1 | tee plan_output.txt
+            "${TF_BIN}" show -json tfplan > tfplan.json
           else
             # Standard plan without binary output when OPA is disabled (only for PRs)
-            if [[ "${{ inputs.use_opentofu }}" == "true" ]]; then
-              tofu plan -no-color -input=false 2>&1 | tee plan_output.txt
-            else
-              terraform plan -no-color -input=false 2>&1 | tee plan_output.txt
-            fi
+            "${TF_BIN}" plan -no-color -input=false 2>&1 | tee plan_output.txt
           fi
         working-directory: ${{ inputs.terraform_working_directory }}
         continue-on-error: true
@@ -837,22 +842,17 @@ jobs:
       - name: Terraform Apply
         if: ${{ steps.set_execution_type.outputs.type == 'apply' }}
         id: apply
+        env:
+          TF_BIN: ${{ inputs.use_opentofu && 'tofu' || 'terraform' }}
+          OPA_ENABLED: ${{ inputs.enable_opa_policy_check }}
         run: |
           set -o pipefail
-          if [[ "${{ inputs.enable_opa_policy_check }}" == "true" ]]; then
+          if [[ "${OPA_ENABLED}" == "true" ]]; then
             # Apply the validated plan when OPA is enabled
-            if [[ "${{ inputs.use_opentofu }}" == "true" ]]; then
-              tofu apply -auto-approve -no-color tfplan 2>&1 | tee apply_output.txt
-            else
-              terraform apply -auto-approve -no-color tfplan 2>&1 | tee apply_output.txt
-            fi
+            "${TF_BIN}" apply -auto-approve -no-color tfplan 2>&1 | tee apply_output.txt
           else
             # Standard apply without plan file when OPA is disabled
-            if [[ "${{ inputs.use_opentofu }}" == "true" ]]; then
-              tofu apply -auto-approve -no-color -input=false 2>&1 | tee apply_output.txt
-            else
-              terraform apply -auto-approve -no-color -input=false 2>&1 | tee apply_output.txt
-            fi
+            "${TF_BIN}" apply -auto-approve -no-color -input=false 2>&1 | tee apply_output.txt
           fi
         working-directory: ${{ inputs.terraform_working_directory }}
 
@@ -920,6 +920,9 @@ jobs:
           OPA_STATUS: ${{ needs.terraform-execution.outputs.opa_status }}
           OPA_DENY_COUNT: ${{ needs.terraform-execution.outputs.opa_deny_count }}
           OPA_WARN_COUNT: ${{ needs.terraform-execution.outputs.opa_warn_count }}
+          OPA_ENABLED: ${{ inputs.enable_opa_policy_check }}
+          OPA_FAIL_ON_WARN: ${{ inputs.opa_fail_on_warn }}
+          EXECUTION_ENABLED: ${{ inputs.enable_terraform_execution }}
         run: |
           echo '### WORKFLOW SUMMARY :octocat:' >> $GITHUB_STEP_SUMMARY
           echo '' >> $GITHUB_STEP_SUMMARY
@@ -929,14 +932,14 @@ jobs:
           echo "| ${TF_DOCS_RESULT} | terraform docs |" >> $GITHUB_STEP_SUMMARY
           echo "| ${TF_LINT_RESULT} | terraform lint |" >> $GITHUB_STEP_SUMMARY
           echo "| ${TF_SECURITY_RESULT} | trivy security |" >> $GITHUB_STEP_SUMMARY
-          if [[ "${{ inputs.enable_opa_policy_check }}" == "true" ]]; then
+          if [[ "${OPA_ENABLED}" == "true" ]]; then
             # Determine OPA result with details
             if [[ "${OPA_STATUS}" == "" ]]; then
               OPA_DISPLAY=":heavy_minus_sign: | opa policy check"
             elif [[ "${OPA_DENY_COUNT}" != "" && "${OPA_DENY_COUNT}" != "0" ]]; then
               OPA_DISPLAY=":x: | opa policy check (${OPA_DENY_COUNT} denials)"
             elif [[ "${OPA_WARN_COUNT}" != "" && "${OPA_WARN_COUNT}" != "0" ]]; then
-              if [[ "${{ inputs.opa_fail_on_warn }}" == "true" ]]; then
+              if [[ "${OPA_FAIL_ON_WARN}" == "true" ]]; then
                 OPA_DISPLAY=":x: | opa policy check (${OPA_WARN_COUNT} warnings)"
               else
                 OPA_DISPLAY=":white_check_mark: | opa policy check (${OPA_WARN_COUNT} warnings)"
@@ -948,7 +951,7 @@ jobs:
             fi
             echo "| ${OPA_DISPLAY} |" >> $GITHUB_STEP_SUMMARY
           fi
-          if [[ "${{ inputs.enable_terraform_execution }}" == "true" ]]; then
+          if [[ "${EXECUTION_ENABLED}" == "true" ]]; then
             if [[ "${TF_EXECUTION_TYPE}" == "skip" ]]; then
               echo '| :heavy_minus_sign: | terraform execution |' >> $GITHUB_STEP_SUMMARY
             else
